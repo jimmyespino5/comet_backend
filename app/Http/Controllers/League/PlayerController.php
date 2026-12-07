@@ -8,19 +8,29 @@ use App\Models\TournamentRegistration;
 use App\Models\TournamentRoster;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 
 class PlayerController extends Controller
 {
+    private const FIELD_LABELS = [
+        'dni'        => 'cédula',
+        'first_name' => 'nombre',
+        'last_name'  => 'apellido',
+        'birth_date' => 'fecha de nacimiento',
+        'position'   => 'posición',
+        'photo'      => 'fotografía',
+    ];
+
     /**
-     * Listar todos los jugadores registrados con soporte para búsqueda y paginación.
+     * Listar todos los jugadores (solo admin: la ruta lo exige).
      */
     public function index(Request $request): JsonResponse
     {
         $query = Player::with('user');
 
-        // Filtro por búsqueda (Nombre, Apellido o DNI)
         if ($request->has('search') && !empty($request->search)) {
             $search = $request->search;
             $query->where(function ($q) use ($search) {
@@ -30,7 +40,6 @@ class PlayerController extends Controller
             });
         }
 
-        // Filtro opcional por posición
         if ($request->has('position') && !empty($request->position)) {
             $query->where('position', $request->position);
         }
@@ -41,7 +50,7 @@ class PlayerController extends Controller
     }
 
     /**
-     * Crear un nuevo jugador en el sistema.
+     * Crear un jugador suelto (solo admin: la ruta lo exige). Los delegados usan storeForTeam.
      */
     public function store(Request $request): JsonResponse
     {
@@ -51,14 +60,12 @@ class PlayerController extends Controller
             'first_name' => 'required|string|max:255',
             'last_name'  => 'required|string|max:255',
             'birth_date' => 'required|date|before:today',
-            'photo'      => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048', // 2MB máximo
+            'photo'      => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'position'   => 'nullable|in:goalkeeper,defender,winger,pivot',
         ]);
 
-        // Procesar subida de foto si se envió
         if ($request->hasFile('photo')) {
-            $path = $request->file('photo')->store('players', 'public');
-            $validated['photo_path'] = $path;
+            $validated['photo_path'] = $request->file('photo')->store('players', 'public');
         }
 
         $player = Player::create($validated);
@@ -70,45 +77,57 @@ class PlayerController extends Controller
     }
 
     /**
-     * Ver el perfil completo de un jugador e historial de torneos en los que ha participado.
+     * Perfil de un jugador (admin, o delegado si el jugador está en uno de sus equipos).
      */
-    public function show(Player $player): JsonResponse
+    public function show(Request $request, Player $player): JsonResponse
     {
-        $player->load([
-            'user',
+        Gate::authorize('view', $player);
+
+        $relations = [
             'rosters.registration.tournament',
             'rosters.registration.team',
             'goals',
-            'sanctions'
-        ]);
+            'sanctions',
+        ];
+        if ($request->user()->hasRole('admin')) {
+            $relations[] = 'user';
+        }
 
-        return response()->json($player);
+        return response()->json($player->load($relations));
     }
 
     /**
-     * Actualizar los datos del jugador.
+     * Actualizar un jugador.
+     *  - Admin: puede editar cualquier dato.
+     *  - Delegado (de un equipo donde juega): solo puede COMPLETAR datos que faltan;
+     *    lo que ya está cargado únicamente lo cambia un admin.
      */
     public function update(Request $request, Player $player): JsonResponse
+    {
+        Gate::authorize('update', $player);
+
+        return $request->user()->hasRole('admin')
+            ? $this->updateAsAdmin($request, $player)
+            : $this->completeMissingData($request, $player);
+    }
+
+    private function updateAsAdmin(Request $request, Player $player): JsonResponse
     {
         $validated = $request->validate([
             'user_id'    => 'nullable|exists:users,id|unique:players,user_id,' . $player->id,
             'dni'        => 'required|string|max:20|unique:players,dni,' . $player->id,
             'first_name' => 'required|string|max:255',
             'last_name'  => 'required|string|max:255',
-            'birth_date' => 'required|date|before:today',
+            'birth_date' => 'nullable|date|before:today', // los delegados pueden inscribir sin fecha
             'photo'      => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'position'   => 'nullable|in:goalkeeper,defender,winger,pivot',
         ]);
 
-        // Manejo de reemplazo de foto
         if ($request->hasFile('photo')) {
-            // Eliminar la foto antigua si existe
             if ($player->photo_path && Storage::disk('public')->exists($player->photo_path)) {
                 Storage::disk('public')->delete($player->photo_path);
             }
-
-            $path = $request->file('photo')->store('players', 'public');
-            $validated['photo_path'] = $path;
+            $validated['photo_path'] = $request->file('photo')->store('players', 'public');
         }
 
         $player->update($validated);
@@ -119,12 +138,69 @@ class PlayerController extends Controller
         ]);
     }
 
+    private function completeMissingData(Request $request, Player $player): JsonResponse
+    {
+        $request->validate([
+            'birth_date' => 'nullable|date|before:today',
+            'position'   => 'nullable|in:goalkeeper,defender,winger,pivot',
+            'photo'      => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
+        ]);
+
+        // 1) Datos ya cargados: el delegado no puede cambiarlos
+        $locked = [];
+
+        foreach (['dni', 'first_name', 'last_name'] as $field) {
+            if ($request->has($field) && trim((string) $request->input($field)) !== (string) $player->{$field}) {
+                $locked[] = $field;
+            }
+        }
+        if ($request->filled('birth_date') && $player->birth_date
+            && Carbon::parse($request->input('birth_date'))->toDateString() !== $player->birth_date->toDateString()) {
+            $locked[] = 'birth_date';
+        }
+        if ($request->filled('position') && $player->position && $request->input('position') !== $player->position) {
+            $locked[] = 'position';
+        }
+        if ($request->hasFile('photo') && $player->photo_path) {
+            $locked[] = 'photo';
+        }
+
+        if ($locked) {
+            $labels = array_map(fn ($field) => self::FIELD_LABELS[$field], $locked);
+
+            return response()->json([
+                'message'       => 'Estos datos ya están registrados y solo un administrador puede modificarlos: ' . implode(', ', $labels) . '.',
+                'locked_fields' => $locked,
+            ], 403);
+        }
+
+        // 2) Completar únicamente los campos que están vacíos
+        $updates = [];
+        if ($request->filled('birth_date') && !$player->birth_date) {
+            $updates['birth_date'] = $request->input('birth_date');
+        }
+        if ($request->filled('position') && !$player->position) {
+            $updates['position'] = $request->input('position');
+        }
+        if ($request->hasFile('photo') && !$player->photo_path) {
+            $updates['photo_path'] = $request->file('photo')->store('players', 'public');
+        }
+
+        if ($updates) {
+            $player->update($updates);
+        }
+
+        return response()->json([
+            'message' => $updates ? 'Datos del jugador completados correctamente.' : 'No había datos nuevos que guardar.',
+            'player'  => $player,
+        ]);
+    }
+
     /**
-     * Eliminar un jugador del sistema.
+     * Eliminar un jugador (solo admin: la ruta lo exige).
      */
     public function destroy(Player $player): JsonResponse
     {
-        // Si tiene una foto guardada en disco, la borramos
         if ($player->photo_path && Storage::disk('public')->exists($player->photo_path)) {
             Storage::disk('public')->delete($player->photo_path);
         }
@@ -137,28 +213,39 @@ class PlayerController extends Controller
     }
 
     /**
-     * Crear o buscar un jugador e inscribirlo en la plantilla del equipo.
+     * Crear o buscar un jugador e inscribirlo en la plantilla de un equipo.
+     * Admin: cualquier equipo. Delegado: solo los suyos. Nunca se pisan datos ya cargados.
      */
     public function storeForTeam(Request $request, Team $team): JsonResponse
     {
-        $validated =$request->validate([
+        Gate::authorize('update', $team);
+
+        $isAdmin = $request->user()->hasRole('admin');
+
+        $validated = $request->validate([
             'dni'           => 'required|string|max:20',
             'first_name'    => 'required|string|max:255',
             'last_name'     => 'required|string|max:255',
-            'birth_date'    => 'nullable|date',
+            'birth_date'    => 'nullable|date|before:today',
             'position'      => 'nullable|in:goalkeeper,defender,winger,pivot',
             'photo'         => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'jersey_number' => 'nullable|integer|min:1|max:99',
             'tournament_id' => 'required|exists:tournaments,id',
         ]);
 
-        return DB::transaction(function () use ($request,$validated, $team) { // 1. Manejo de la foto si fue subida$photoPath = null;
-        $photoPath = null;
-            if ($request->hasFile('photo')) {
-                $photoPath =$request->file('photo')->store('players', 'public');
-            }
+        // Primero verificamos la inscripción: así no se crean jugadores ni fotos si la petición va a fallar
+        $registration = TournamentRegistration::where('team_id', $team->id)
+            ->where('tournament_id', $validated['tournament_id'])
+            ->first();
 
-            // 2. Buscar si el jugador ya existe por su DNI o crearlo (Tabla `players`)
+        if (!$registration) {
+            return response()->json([
+                'message' => 'El equipo no está inscrito en el torneo especificado.'
+            ], 422);
+        }
+
+        return DB::transaction(function () use ($request, $validated, $registration, $isAdmin) {
+            // Buscar al jugador por su cédula o crearlo
             $player = Player::firstOrCreate(
                 ['dni' => $validated['dni']],
                 [
@@ -166,32 +253,42 @@ class PlayerController extends Controller
                     'last_name'  => $validated['last_name'],
                     'birth_date' => $validated['birth_date'] ?? null,
                     'position'   => $validated['position'] ?? null,
-                    'photo_path' => $photoPath,
                 ]
             );
 
-            // 3. Buscar la inscripción del equipo en ese torneo
-            $registration = TournamentRegistration::where('team_id',$team->id)
-                ->where('tournament_id', $validated['tournament_id'])
-                ->first();
-
-            if (!$registration) {
-                return response()->json([
-                    'message' => 'El equipo no está inscrito en el torneo especificado.'
-                ], 422);
+            // Si ya existía, solo se rellenan los datos que le faltan (nunca se pisan los existentes)
+            if (!$player->wasRecentlyCreated) {
+                $missing = [];
+                if (!$player->birth_date && !empty($validated['birth_date'])) {
+                    $missing['birth_date'] = $validated['birth_date'];
+                }
+                if (!$player->position && !empty($validated['position'])) {
+                    $missing['position'] = $validated['position'];
+                }
+                if ($missing) {
+                    $player->update($missing);
+                }
             }
 
-            // 4. Inscribir al jugador en la plantilla (Tabla `tournament_rosters`)
-            $roster = TournamentRoster::updateOrCreate(
-                [
-                    'tournament_registration_id' => $registration->id,
-                    'player_id'                  => $player->id,
-                ],
-                [
-                    'jersey_number' => $validated['jersey_number'] ?? null,
-                    'is_active'     => true,
-                ]
-            );
+            // La foto se guarda solo si el jugador todavía no tiene una (evita archivos huérfanos)
+            if ($request->hasFile('photo') && !$player->photo_path) {
+                $player->update([
+                    'photo_path' => $request->file('photo')->store('players', 'public'),
+                ]);
+            }
+
+            // Inscribir en la plantilla del torneo. El dorsal se asigna si no tenía; solo el admin lo cambia.
+            $roster = TournamentRoster::firstOrNew([
+                'tournament_registration_id' => $registration->id,
+                'player_id'                  => $player->id,
+            ]);
+
+            $incomingNumber = $validated['jersey_number'] ?? null;
+            if ($incomingNumber !== null && ($isAdmin || $roster->jersey_number === null)) {
+                $roster->jersey_number = $incomingNumber;
+            }
+            $roster->is_active = true;
+            $roster->save();
 
             return response()->json([
                 'message' => 'Jugador registrado e inscrito en la plantilla correctamente.',

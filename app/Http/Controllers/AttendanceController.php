@@ -50,7 +50,7 @@ class AttendanceController extends Controller
                 'device_token' => $validated['device_token'],
                 'marked_at'    => now()->toIso8601String(),
             ],
-        ], 201);
+        ], 404);
         }
         if ($validated['user_license'] === '1' && $validated['id_licence'] !== '1' && $validated['device_token'] === '1') {
             return response()->json([
@@ -63,7 +63,7 @@ class AttendanceController extends Controller
                 'device_token' => $validated['device_token'],
                 'marked_at'    => now()->toIso8601String(),
             ],
-        ], 201);
+        ], 403);
         }
         if ($validated['user_license'] === '1' && $validated['id_licence'] === '1' && $validated['device_token'] !== '1') {
             return response()->json([
@@ -76,7 +76,7 @@ class AttendanceController extends Controller
                 'device_token' => $validated['device_token'],
                 'marked_at'    => now()->toIso8601String(),
             ],
-        ], 201);
+        ], 403);
         }
 
         return response()->json([

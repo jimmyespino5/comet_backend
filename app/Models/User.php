@@ -22,7 +22,8 @@ use Spatie\Permission\Traits\HasRoles; // Añadimos esta
         'last_name',
         'phone',
         'dni',
-        'is_active',])]
+        'is_active',
+        'must_change_password',])]
 
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
@@ -33,6 +34,7 @@ class User extends Authenticatable
 
     protected $casts = [
         'is_active' => 'boolean',
+        'must_change_password' => 'boolean',
     ];
 
     /**

@@ -21,6 +21,7 @@ class MatchSanction extends Model
         'player_id',
         'card_type',
         'minute',
+        'half',
         'fine_amount',
         'is_paid',
     ];

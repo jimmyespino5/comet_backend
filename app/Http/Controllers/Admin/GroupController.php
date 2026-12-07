@@ -4,63 +4,59 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Group;
+use App\Models\Tournament;
+use App\Models\TournamentRegistration;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class GroupController extends Controller
 {
     /**
-     * Display a listing of the resource.
+     * Crear un grupo en un torneo ("Grupo A", "Zona 1"...). Un torneo puede no tener ninguno.
      */
-    public function index()
+    public function store(Request $request, Tournament $tournament): JsonResponse
     {
-        //
+        $validated = $request->validate([
+            'name' => [
+                'required', 'string', 'max:255',
+                Rule::unique('groups', 'name')->where('tournament_id', $tournament->id),
+            ],
+        ], ['name.unique' => 'Ya existe un grupo con ese nombre en este torneo.']);
+
+        $group = $tournament->groups()->create($validated);
+
+        return response()->json(['message' => 'Grupo creado.', 'group' => $group], 201);
     }
 
     /**
-     * Show the form for creating a new resource.
+     * Renombrar un grupo.
      */
-    public function create()
+    public function update(Request $request, Group $group): JsonResponse
     {
-        //
+        $validated = $request->validate([
+            'name' => [
+                'required', 'string', 'max:255',
+                Rule::unique('groups', 'name')
+                    ->where('tournament_id', $group->tournament_id)
+                    ->ignore($group->id),
+            ],
+        ], ['name.unique' => 'Ya existe un grupo con ese nombre en este torneo.']);
+
+        $group->update($validated);
+
+        return response()->json(['message' => 'Grupo actualizado.', 'group' => $group]);
     }
 
     /**
-     * Store a newly created resource in storage.
+     * Eliminar un grupo: sus equipos y partidos quedan sin grupo.
      */
-    public function store(Request $request)
+    public function destroy(Group $group): JsonResponse
     {
-        //
-    }
+        TournamentRegistration::where('group_id', $group->id)->update(['group_id' => null]);
 
-    /**
-     * Display the specified resource.
-     */
-    public function show(Group $group)
-    {
-        //
-    }
+        $group->delete();
 
-    /**
-     * Show the form for editing the specified resource.
-     */
-    public function edit(Group $group)
-    {
-        //
-    }
-
-    /**
-     * Update the specified resource in storage.
-     */
-    public function update(Request $request, Group $group)
-    {
-        //
-    }
-
-    /**
-     * Remove the specified resource from storage.
-     */
-    public function destroy(Group $group)
-    {
-        //
+        return response()->json(['message' => 'Grupo eliminado. Sus equipos quedaron sin grupo.']);
     }
 }

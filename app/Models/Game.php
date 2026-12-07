@@ -12,12 +12,25 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Game extends Model
 {
     use HasFactory;
 
     protected $table = 'matches';
+
+    /** Valores del enum `status` de la tabla matches. */
+    public const STATUSES = ['scheduled', 'in_progress', 'completed', 'suspended', 'postponed'];
+
+    /** Relaciones (solo los datos públicos) que se cargan para mostrar un partido en el calendario. */
+    public const CALENDAR_RELATIONS = [
+        'homeRegistration:id,team_id,group_id',
+        'homeRegistration.team:id,name,logo_path,primary_color,secondary_color',
+        'awayRegistration:id,team_id,group_id',
+        'awayRegistration.team:id,name,logo_path,primary_color,secondary_color',
+        'group:id,name',
+    ];
 
     protected $fillable = [
         'round_id',
@@ -29,13 +42,27 @@ class Game extends Model
         'home_score',
         'away_score',
         'status',
+        'decides_winner',
+        'bracket_slot',
+        'home_penalties',
+        'away_penalties',
     ];
 
     protected $casts = [
         'scheduled_at' => 'datetime',
         'home_score' => 'integer',
         'away_score' => 'integer',
+        'decides_winner' => 'boolean',
     ];
+
+    /**
+     * Las fechas del partido son la hora que se programó en la cancha (hora local), sin zona horaria.
+     * Así el frontend muestra exactamente lo que escribió el admin, sin conversiones a UTC.
+     */
+    protected function serializeDate(\DateTimeInterface $date): string
+    {
+        return $date->format('Y-m-d\TH:i:s');
+    }
 
     public function round(): BelongsTo
     {
@@ -55,6 +82,27 @@ class Game extends Model
     public function awayRegistration(): BelongsTo
     {
         return $this->belongsTo(TournamentRegistration::class, 'away_registration_id');
+    }
+
+    /** Planilla de juego (datos generales: árbitros, horas, observaciones, cierre). */
+    public function sheet(): HasOne
+    {
+        return $this->hasOne(MatchSheet::class, 'match_id');
+    }
+
+    public function penaltyKicks(): HasMany
+    {
+        return $this->hasMany(MatchPenaltyKick::class, 'match_id');
+    }
+
+    public function teamSheets(): HasMany
+    {
+        return $this->hasMany(MatchTeamSheet::class, 'match_id');
+    }
+
+    public function lineups(): HasMany
+    {
+        return $this->hasMany(MatchLineup::class, 'match_id');
     }
 
     public function goals(): HasMany

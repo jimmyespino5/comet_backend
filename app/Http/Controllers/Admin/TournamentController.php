@@ -6,10 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Models\Tournament;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
 class TournamentController extends Controller
 {
+    /** Estados en los que un torneo acepta inscripciones de equipos. */
+    public const OPEN_STATUSES = ['in_progress'];
+
     /**
      * Display a listing of the resource.
      */
@@ -20,12 +24,25 @@ class TournamentController extends Controller
         $query = Tournament::withCount('registrations')
             ->orderBy('created_at', 'desc');
 
-        // 🛡️ Si el usuario NO es administrador (es delegado), solo puede ver el torneo activo
-        if (!$user || !$user->hasRole('admin')) {
-            $query->where('status', 'in_progress');
+        // Un delegado solo ve los torneos donde alguno de sus equipos está inscrito
+        if (!$user->hasRole('admin')) {
+            $query->whereHas('registrations.team', fn ($q) => $q->where('delegate_id', $user->id));
         }
 
         $tournaments = $query->paginate(10);
+
+        return response()->json($tournaments);
+    }
+
+    /**
+     * Torneos que aceptan inscripciones (datos mínimos, para el formulario de inscripción).
+     * Existe aparte porque un delegado todavía no está inscrito y, por tanto, no los vería en index().
+     */
+    public function openForRegistration(): JsonResponse
+    {
+        $tournaments = Tournament::whereIn('status', self::OPEN_STATUSES)
+            ->orderBy('created_at', 'desc')
+            ->get(['id', 'name', 'edition', 'status', 'start_date', 'end_date', 'entry_fee']);
 
         return response()->json($tournaments);
     }
@@ -53,7 +70,15 @@ class TournamentController extends Controller
             'status' => 'required|in:draft,in_progress,completed,cancelled',
         ]);
 
-        $tournament = Tournament::create($validated);
+        $tournament = DB::transaction(function () use ($validated) {
+            // Igual que en updateStatus(): solo puede haber un torneo "en proceso",
+            // así que si este se crea activo, el anterior pasa a completado.
+            if ($validated['status'] === 'in_progress') {
+                Tournament::where('status', 'in_progress')->update(['status' => 'completed']);
+            }
+
+            return Tournament::create($validated);
+        });
 
         return response()->json([
             'message' => 'Torneo creado exitosamente.',
@@ -66,12 +91,23 @@ class TournamentController extends Controller
     /**
      * Display the specified resource.
      */
-    public function show(Tournament $tournament)
+    public function show(Request $request, Tournament $tournament)
     {
+        $user = $request->user();
+
+        if (!$user->hasRole('admin')) {
+            $enrolled = $tournament->registrations()
+                ->whereHas('team', fn ($q) => $q->where('delegate_id', $user->id))
+                ->exists();
+
+            if (!$enrolled) {
+                return response()->json(['message' => 'No estás inscrito en este torneo.'], 403);
+            }
+        }
+
         $tournament->load(['groups', 'registrations.team', 'rounds']);
 
         return response()->json($tournament);
-        //return view('admin.tournaments.show', compact('tournament'));
     }
 
     /**

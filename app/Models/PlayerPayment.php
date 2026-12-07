@@ -14,6 +14,10 @@ class PlayerPayment extends Model
     protected $fillable = [
         'match_sanction_id',
         'amount',
+        'currency',
+        'exchange_rate',
+        'amount_usd',
+        'registered_by',
         'payment_date',
         'payment_method',
         'reference_number',
@@ -22,6 +26,8 @@ class PlayerPayment extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'exchange_rate' => 'decimal:4',
+        'amount_usd' => 'decimal:2',
         'payment_date' => 'date',
     ];
 

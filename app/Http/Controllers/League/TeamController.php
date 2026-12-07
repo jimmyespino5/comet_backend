@@ -7,162 +7,172 @@ use App\Models\TournamentRegistration;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 
 class TeamController extends Controller
 {
+    private const DELEGATE_COLUMNS = 'delegate:id,name,last_name,email,phone,dni';
+
     /**
-     * Listar todos los equipos registrados con búsqueda por nombre.
+     * Listar equipos. El admin ve todos; un delegado solo los suyos (puede tener varios).
      */
     public function index(Request $request): JsonResponse
-{
-    $user = $request->user();
+    {
+        $user = $request->user();
 
-    $query = Team::with(['delegate:id,name,last_name,email,phone,dni', 'players'])
-                 ->withCount('registrations');
+        $query = Team::with([self::DELEGATE_COLUMNS, 'registrations.players'])
+            ->withCount('registrations');
 
-    // 🛡️ Si el usuario NO es administrador, filtramos solo sus propios equipos (Delegado)
-    if (!$user->hasRole('admin')) {
-        $query->where('delegate_id', $user->id);
+        if (!$user->hasRole('admin')) {
+            $query->where('delegate_id', $user->id);
+        }
+
+        if ($request->filled('search')) {
+            $query->where('name', 'like', '%' . $request->search . '%');
+        }
+
+        $teams = $query->orderBy('name', 'asc')->paginate(15);
+
+        // El frontend espera `players` en cada equipo: reunimos los jugadores de todas sus
+        // inscripciones (sin repetir) y exponemos el dorsal de la plantilla como `jersey_number`.
+        $teams->getCollection()->transform(function (Team $team) {
+            $players = $team->registrations
+                ->flatMap(fn ($registration) => $registration->players)
+                ->unique('id')
+                ->values();
+
+            $players->each(fn ($player) => $player->setAttribute('jersey_number', $player->pivot->jersey_number ?? null));
+
+            $team->setRelation('players', $players);
+            $team->unsetRelation('registrations');
+
+            return $team;
+        });
+
+        return response()->json($teams);
     }
-
-    // Búsqueda opcional por nombre del equipo
-    if ($request->has('search') && !empty($request->search)) {
-        $query->where('name', 'like', "%{$request->search}%");
-    }
-
-    $teams = $query->orderBy('name', 'asc')->paginate(15);
-
-    return response()->json($teams);
-}
 
     /**
-     * Crear un nuevo equipo en el sistema.
+     * Crear un equipo.
+     *  - Delegado: el equipo siempre queda a su nombre.
+     *  - Admin: indica la cédula de un delegado que ya tenga cuenta.
      */
     public function store(Request $request): JsonResponse
     {
+        Gate::authorize('create', Team::class);
+
+        $user = $request->user();
+        $isAdmin = $user->hasRole('admin');
+
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'delegate_cedula' => 'required|string', // Ya no exigimos 'exists' porque lo manejaremos nosotros
-            'delegate_name' => 'nullable|string|max:255', // Opcional: nombre por si hay que crearlo
-            'primary_color' => 'nullable|string|size:7',
+            'name'            => 'required|string|max:255',
+            'delegate_cedula' => [Rule::requiredIf($isAdmin), 'nullable', 'string'],
+            'primary_color'   => 'nullable|string|size:7',
             'secondary_color' => 'nullable|string|size:7',
-            'logo_path' => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
+            'logo_path'       => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
         ]);
 
-        // 1. Buscamos al usuario por su cédula
-        $delegate = User::where('dni', $request->delegate_cedula)->first();
-
-        // 2. Si NO existe, lo creamos automáticamente al vuelo
-        if (!$delegate) {
-            $delegate = User::create([
-                'name' => $request->delegate_name ?? 'Delegado',
-                'last_name' => $request->delegate_last_name ?? 'Temporal', // 👈 ¡Obligatorio por tu base de datos!
-                'dni' => $request->delegate_cedula,
-                'email' => 'delegado_' . $request->delegate_cedula . '@futsal.local',
-                'password' => Hash::make('12345678'),
-                'role_id' => 3, // 👈 Ajusta este número según el ID del rol "Delegado" en tu BD (visto en tu error)
-            ]);
-            $delegate->assignRole('delegate');
+        if ($isAdmin) {
+            $delegate = User::where('dni', $validated['delegate_cedula'])->first();
+            if (!$delegate) {
+                return $this->delegateNotFound();
+            }
+        } else {
+            $delegate = $user;
         }
 
-        // 3. Procesamos el logo si se subió
         $logoPath = null;
         if ($request->hasFile('logo_path')) {
             $logoPath = $request->file('logo_path')->store('teams', 'public');
         }
 
-        // 4. Creamos el equipo usando el ID del delegado (sea que ya existía o se acaba de crear)
         $team = Team::create([
-            'name' => $request->name,
-            'delegate_id' => $delegate->id,
-            'primary_color' => $request->primary_color,
-            'secondary_color' => $request->secondary_color,
-            'logo_path' => $logoPath,
+            'name'            => $validated['name'],
+            'delegate_id'     => $delegate->id,
+            'primary_color'   => $validated['primary_color'] ?? null,
+            'secondary_color' => $validated['secondary_color'] ?? null,
+            'logo_path'       => $logoPath,
         ]);
 
         return response()->json([
-            'message' => '¡Equipo y delegado procesados con éxito!',
-            'team' => $team
+            'message' => '¡Equipo registrado con éxito!',
+            'team'    => $team->load(self::DELEGATE_COLUMNS),
         ], 201);
     }
 
     /**
-     * Ver el detalle de un equipo (su delegado, sus inscripciones en torneos y plantilla activa).
+     * Detalle de un equipo (solo su delegado o un admin).
      */
     public function show(Team $team): JsonResponse
     {
+        Gate::authorize('view', $team);
+
         $team->load([
             'delegate:id,name,last_name,email,phone',
             'registrations.tournament',
             'registrations.group',
-            'registrations.roster.player'
+            'registrations.roster.player',
         ]);
 
         return response()->json($team);
     }
 
     /**
-     * Actualizar la información del equipo.
+     * Actualizar el equipo. El delegado edita nombre, colores y escudo de SUS equipos;
+     * solo el admin puede reasignar el equipo a otro delegado.
      */
     public function update(Request $request, Team $team): JsonResponse
     {
+        Gate::authorize('update', $team);
+
+        $isAdmin = $request->user()->hasRole('admin');
+
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'delegate_cedula' => 'required|string',
-            'delegate_name' => 'nullable|string|max:255',
-            'delegate_last_name' => 'nullable|string|max:255',
-            'primary_color' => 'nullable|string|size:7',
+            'name'            => 'required|string|max:255',
+            'delegate_cedula' => 'nullable|string',
+            'primary_color'   => 'nullable|string|size:7',
             'secondary_color' => 'nullable|string|size:7',
-            'logo_path' => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
+            'logo_path'       => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
         ]);
 
-        // 1. Verificar o gestionar al delegado por si cambió la cédula
-        $delegate = \App\Models\User::where('dni', $request->delegate_cedula)->first();
-
-        if (!$delegate) {
-            $delegate = \App\Models\User::create([
-                'name' => $request->delegate_name ?? 'Delegado',
-                'last_name' => $request->delegate_last_name ?? 'Temporal',
-                'dni' => $request->delegate_cedula,
-                'email' => 'delegado_' . $request->delegate_cedula . '@futsal.local',
-                'password' => \Illuminate\Support\Facades\Hash::make('password123'),
-                'role_id' => 3,
-            ]);
+        $delegateId = $team->delegate_id;
+        if ($isAdmin && !empty($validated['delegate_cedula'])) {
+            $delegate = User::where('dni', $validated['delegate_cedula'])->first();
+            if (!$delegate) {
+                return $this->delegateNotFound();
+            }
+            $delegateId = $delegate->id;
         }
 
-        // 2. Manejar el reemplazo del logo si subió uno nuevo
-        $logoPath = $team->logo_path; // Mantiene el actual por defecto
+        $logoPath = $team->logo_path;
         if ($request->hasFile('logo_path')) {
-            // Opcional: borrar el logo anterior del storage si deseas limpiar espacio
-            if ($team->logo_path && \Illuminate\Support\Facades\Storage::disk('public')->exists($team->logo_path)) {
-                \Illuminate\Support\Facades\Storage::disk('public')->delete($team->logo_path);
+            if ($team->logo_path && Storage::disk('public')->exists($team->logo_path)) {
+                Storage::disk('public')->delete($team->logo_path);
             }
             $logoPath = $request->file('logo_path')->store('teams', 'public');
         }
 
-        // 3. Actualizar el equipo
         $team->update([
-            'name' => $request->name,
-            'delegate_id' => $delegate->id,
-            'primary_color' => $request->primary_color,
-            'secondary_color' => $request->secondary_color,
-            'logo_path' => $logoPath,
+            'name'            => $validated['name'],
+            'delegate_id'     => $delegateId,
+            'primary_color'   => $validated['primary_color'] ?? $team->primary_color,
+            'secondary_color' => $validated['secondary_color'] ?? $team->secondary_color,
+            'logo_path'       => $logoPath,
         ]);
 
         return response()->json([
             'message' => '¡Equipo actualizado con éxito!',
-            'team' => $team->load('delegate') // Cargamos la relación si la necesitas
+            'team'    => $team->load(self::DELEGATE_COLUMNS),
         ]);
     }
 
     /**
-     * Eliminar un equipo del sistema.
+     * Eliminar un equipo (solo admin: la ruta lo exige).
      */
     public function destroy(Team $team): JsonResponse
     {
-        // Borrar el archivo del logo si existe en el disco
         if ($team->logo_path && Storage::disk('public')->exists($team->logo_path)) {
             Storage::disk('public')->delete($team->logo_path);
         }
@@ -174,15 +184,20 @@ class TeamController extends Controller
         ]);
     }
 
-
-    // En tu controlador (ej. TournamentRegistrationController o TeamController)
-    public function getTeamRoster(Request $request, int $teamId)
+    /**
+     * Plantilla de un equipo en un torneo (solo su delegado o un admin).
+     */
+    public function getTeamRoster(Request $request, int $teamId): JsonResponse
     {
-        $tournamentId = $request->query('tournament_id');
+        $team = Team::findOrFail($teamId);
+        Gate::authorize('view', $team);
 
-        // Buscamos la inscripción del equipo en este torneo específico
-        $registration = TournamentRegistration::where('team_id', $teamId)
-            ->where('tournament_id', $tournamentId)
+        $request->validate([
+            'tournament_id' => 'required|exists:tournaments,id',
+        ]);
+
+        $registration = TournamentRegistration::where('team_id', $team->id)
+            ->where('tournament_id', $request->query('tournament_id'))
             ->with('players')
             ->first();
 
@@ -191,5 +206,12 @@ class TeamController extends Controller
         }
 
         return response()->json($registration);
+    }
+
+    private function delegateNotFound(): JsonResponse
+    {
+        return response()->json([
+            'message' => 'No hay un delegado registrado con esa cédula. Pídele que cree su cuenta primero.'
+        ], 422);
     }
 }

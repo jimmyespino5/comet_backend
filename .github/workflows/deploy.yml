@@ -1,8 +1,15 @@
+# Reemplaza .github/workflows/deploy.yml del repositorio del BACKEND.
+# Es tu mismo workflow, con estos cambios:
+#  - route:cache fuera: routes/api.php tiene rutas con funciones anónimas (/prueba, /user) y no se pueden cachear
+#  - se crean las carpetas de storage, se limpian cachés y se refresca la caché de roles
+#  - script_stop: si un comando falla, el despliegue se detiene y GitHub lo marca en rojo
+#  - no se suben .git, .github ni tests (el servidor no los necesita)
+
 name: Deploy Laravel Backend to Droplet
 
 on:
   push:
-    branches: [ main ] # Cambia a master si esa es tu rama principal
+    branches: [ main ]
 
 jobs:
   deploy:
@@ -21,6 +28,9 @@ jobs:
       - name: Instalar dependencias de Composer
         run: composer install --no-dev --optimize-autoloader --no-interaction
 
+      - name: Quitar lo que el servidor no necesita
+        run: rm -rf .git .github tests node_modules
+
       - name: Sincronizar archivos al Droplet por SSH
         uses: appleboy/scp-action@v0.1.7
         with:
@@ -38,12 +48,22 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
           port: ${{ secrets.SSH_PORT }}
+          script_stop: true
           script: |
             cd /var/www/comet-app/backend
+
+            # Carpetas que Laravel necesita escribir
+            mkdir -p storage/app/public storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache
             chown -R www-data:www-data storage bootstrap/cache
             chmod -R 775 storage bootstrap/cache
+
+            # Base de datos
             php artisan migrate --force
+
+            # Cachés
+            php artisan optimize:clear
+            php artisan permission:cache-reset
             php artisan config:cache
-            php artisan route:cache
             php artisan view:cache
-            sudo systemctl restart php8.3-fpm
+
+            sudo systemctl reload php8.3-fpm

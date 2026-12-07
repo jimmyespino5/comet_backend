@@ -18,6 +18,7 @@ class Goal extends Model
         'team_id',
         'player_id',
         'minute',
+        'half',
         'type',
     ];
 

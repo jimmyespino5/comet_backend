@@ -25,6 +25,8 @@ class TournamentRegistration extends Model
         'group_id',
         'registered_at',
         'payment_status',
+        'tiebreak_rank',
+        'wildcard_rank',
     ];
 
     protected $casts = [
