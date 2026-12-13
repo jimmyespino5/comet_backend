@@ -58,50 +58,7 @@ class StandingsController extends Controller
             return response()->json(['message' => 'No estás inscrito en este torneo.'], 403);
         }
 
-        $totals = Goal::query()
-            ->join('matches', 'matches.id', '=', 'goals.match_id')
-            ->join('rounds', 'rounds.id', '=', 'matches.round_id')
-            ->where('rounds.tournament_id', $tournament->id)
-            ->whereNotNull('rounds.published_at')
-            ->where('goals.type', '!=', 'own_goal')
-            ->groupBy('goals.player_id', 'goals.team_id')
-            ->selectRaw('goals.player_id, goals.team_id, COUNT(*) as total')
-            ->get();
-
-        $players = Player::whereIn('id', $totals->pluck('player_id'))->get(['id', 'first_name', 'last_name'])->keyBy('id');
-        $teams = Team::whereIn('id', $totals->pluck('team_id'))->get()->keyBy('id');
-
-        $rows = $totals
-            ->map(fn ($row) => [
-                'player_id' => (int) $row->player_id,
-                'name'      => trim(($players[$row->player_id]->first_name ?? '') . ' ' . ($players[$row->player_id]->last_name ?? '')),
-                'team'      => [
-                    'id'            => (int) $row->team_id,
-                    'name'          => $teams[$row->team_id]->name ?? '',
-                    'logo_url'      => $teams[$row->team_id]->logo_url ?? null,
-                    'logo_path'     => $teams[$row->team_id]->logo_path ?? null,
-                    'primary_color' => $teams[$row->team_id]->primary_color ?? null,
-                ],
-                'goals'     => (int) $row->total,
-            ])
-            ->sort(fn ($a, $b) => [$b['goals'], $a['name']] <=> [$a['goals'], $b['name']])
-            ->values()
-            ->take(30);
-
-        // Mismo número de goles = misma posición
-        $rank = 0;
-        $previous = null;
-        $ranked = $rows->map(function ($row, $index) use (&$rank, &$previous) {
-            if ($row['goals'] !== $previous) {
-                $rank = $index + 1;
-                $previous = $row['goals'];
-            }
-            $row['rank'] = $rank;
-
-            return $row;
-        });
-
-        return response()->json(['scorers' => $ranked->values()]);
+        return response()->json(['scorers' => $this->standings->scorers($tournament, 30)]);
     }
 
     /**

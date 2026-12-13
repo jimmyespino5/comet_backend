@@ -9,6 +9,7 @@ use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Middleware\EnsurePasswordIsChanged;
 use App\Http\Controllers\Finance\FinanceController;
+use App\Http\Controllers\League\DashboardController;
 use App\Http\Controllers\League\GameController;
 use App\Http\Controllers\League\KnockoutController;
 use App\Http\Controllers\League\LiveController;
@@ -61,6 +62,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/tournaments/{tournament}/scorers', [StandingsController::class, 'scorers'])->whereNumber('tournament');
     // Deudas, multas y pagos: el admin ve todos los equipos; el delegado, los suyos
     Route::get('/tournaments/{tournament}/finances', [FinanceController::class, 'index'])->whereNumber('tournament');
+    // Resumen general del torneo (pantalla de inicio)
+    Route::get('/tournaments/{tournament}/dashboard', [DashboardController::class, 'show'])->whereNumber('tournament');
     // En vivo: partidos en juego y crónica de un partido (el delegado las consulta cada pocos segundos)
     Route::get('/tournaments/{tournament}/live', [LiveController::class, 'live'])->whereNumber('tournament')->middleware('throttle:60,1');
     Route::get('/games/{game}/chronicle', [LiveController::class, 'chronicle'])->whereNumber('game')->middleware('throttle:60,1');
