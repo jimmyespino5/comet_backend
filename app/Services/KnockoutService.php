@@ -132,9 +132,11 @@ class KnockoutService
 
     public function suggest(Tournament $tournament, string $source, ?int $roundId = null, ?string $method = null): array
     {
-        return $source === 'round'
-            ? $this->suggestFromRound($tournament, (int) $roundId)
-            : $this->suggestFromGroups($tournament, $method);
+        return match ($source) {
+            'round'       => $this->suggestFromRound($tournament, (int) $roundId),
+            'third_place' => $this->suggestThirdPlace($tournament, (int) $roundId),
+            default       => $this->suggestFromGroups($tournament, $method),
+        };
     }
 
     /** Equipos clasificados, ordenados por siembra: primero los de mejor posición en su grupo. */
@@ -281,14 +283,14 @@ class KnockoutService
             return $this->notReady('La ronda indicada no existe en este torneo.');
         }
 
-        $games = Game::where('round_id', $round->id)->where('decides_winner', true)->orderBy('id')->get();
+        $games = Game::where('round_id', $round->id)->where('decides_winner', true)->where('is_third_place', false)->orderBy('id')->get();
         if ($games->isEmpty()) {
             return $this->notReady('Esa ronda no es una ronda de eliminatoria.');
         }
 
         $laterExists = Round::where('tournament_id', $tournament->id)
             ->where('round_number', '>', $round->round_number)
-            ->whereHas('games', fn ($q) => $q->where('decides_winner', true))
+            ->whereHas('games', fn ($q) => $q->where('decides_winner', true)->where('is_third_place', false))
             ->exists();
         if ($laterExists) {
             return $this->notReady('Ya existe una ronda posterior a esta.');
@@ -349,11 +351,99 @@ class KnockoutService
             ];
         }
 
+        // Si la ronda tiene 2 partidos (semifinales), se ofrece el partido por el tercer puesto entre los perdedores
+        $thirdPlace = null;
+        if ($games->count() === 2 && !$this->thirdPlaceExists($tournament)) {
+            $losers = $games
+                ->map(fn ($g) => (int) $this->winnerId($g) === (int) $g->home_registration_id
+                    ? (int) $g->away_registration_id
+                    : (int) $g->home_registration_id)
+                ->values();
+
+            $thirdPlace = [
+                'home_registration_id' => $losers[0],
+                'away_registration_id' => $losers[1],
+                'home'                 => $teamOf($losers[0]),
+                'away'                 => $teamOf($losers[1]),
+            ];
+        }
+
         return $this->result(true, [
-            'messages'   => $messages,
-            'round_name' => $this->stageName(count($list)),
-            'pool'       => $pool,
-            'pairs'      => $pairs,
+            'messages'    => $messages,
+            'round_name'  => $this->stageName(count($list)),
+            'pool'        => $pool,
+            'pairs'       => $pairs,
+            'third_place' => $thirdPlace,
+        ]);
+    }
+
+    /** ¿Ya hay un partido por el tercer puesto en este torneo? */
+    public function thirdPlaceExists(Tournament $tournament): bool
+    {
+        return Game::whereHas('round', fn ($q) => $q->where('tournament_id', $tournament->id))
+            ->where('is_third_place', true)
+            ->exists();
+    }
+
+    /**
+     * Propuesta del partido por el tercer puesto: los perdedores de las semifinales.
+     * Es opcional y se puede crear en cualquier momento tras las semifinales.
+     */
+    private function suggestThirdPlace(Tournament $tournament, int $roundId): array
+    {
+        $round = Round::where('tournament_id', $tournament->id)->find($roundId);
+        if (!$round) {
+            return $this->notReady('La ronda indicada no existe en este torneo.');
+        }
+
+        if ($this->thirdPlaceExists($tournament)) {
+            return $this->notReady('Ya existe un partido por el tercer puesto en este torneo.');
+        }
+
+        $games = Game::where('round_id', $round->id)->where('decides_winner', true)->where('is_third_place', false)->orderBy('id')->get();
+        if ($games->count() !== 2) {
+            return $this->notReady('El partido por el tercer puesto se arma tras las semifinales (una ronda de 2 partidos).');
+        }
+
+        $registrations = $tournament->registrations()
+            ->with('team:id,name,logo_path,primary_color,secondary_color')
+            ->get()
+            ->keyBy('id');
+        $teamOf = fn (int $registrationId) => $this->registrationTeam($registrations->get($registrationId));
+
+        $losers = [];
+        $pending = [];
+        foreach ($games as $game) {
+            $winner = $this->winnerId($game);
+            if ($winner === null) {
+                $pending[] = ($teamOf((int) $game->home_registration_id)['name'] ?? 'Local') . ' vs ' . ($teamOf((int) $game->away_registration_id)['name'] ?? 'Visitante');
+                continue;
+            }
+            $losers[] = $winner === (int) $game->home_registration_id ? (int) $game->away_registration_id : (int) $game->home_registration_id;
+        }
+
+        if ($pending) {
+            return $this->notReady('Faltan semifinales por definir: ' . implode('; ', $pending) . '.');
+        }
+
+        // Si la final ya existe, el partido se puede agregar a su misma ronda
+        $finalRound = Round::where('tournament_id', $tournament->id)
+            ->where('round_number', '>', $round->round_number)
+            ->whereHas('games', fn ($q) => $q->where('decides_winner', true)->where('is_third_place', false))
+            ->orderBy('round_number')
+            ->first(['id', 'round_number', 'name']);
+
+        return $this->result(true, [
+            'messages'     => ['Este partido es opcional: úsalo solo si se va a jugar.'],
+            'round_name'   => 'Partido por el tercer puesto',
+            'pool'         => array_map(fn ($id) => ['registration_id' => $id, 'team' => $teamOf($id), 'group_name' => null, 'seed' => null, 'position' => null], $losers),
+            'pairs'        => [[
+                'slot'                 => 0,
+                'home_registration_id' => $losers[0],
+                'away_registration_id' => $losers[1],
+                'warning'              => null,
+            ]],
+            'target_round' => $finalRound ? ['id' => (int) $finalRound->id, 'name' => $finalRound->name ?: 'Ronda ' . $finalRound->round_number] : null,
         ]);
     }
 
@@ -373,6 +463,8 @@ class KnockoutService
             'pairs'      => [],
             'byes'       => [],
             'champion'   => null,
+            'third_place'  => null,
+            'target_round' => null,
         ], $extra);
     }
 

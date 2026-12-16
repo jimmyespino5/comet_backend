@@ -160,6 +160,7 @@ Route::middleware('auth:sanctum')->group(function () {
         // Fase final: propuesta de cruces y creación de la ronda
         Route::get('/tournaments/{tournament}/knockout/suggestion', [KnockoutController::class, 'suggestion'])->whereNumber('tournament');
         Route::post('/tournaments/{tournament}/knockout/rounds', [KnockoutController::class, 'createRound'])->whereNumber('tournament');
+        Route::post('/tournaments/{tournament}/knockout/third-place', [KnockoutController::class, 'createThirdPlace'])->whereNumber('tournament');
 
         // Grupos del torneo (un torneo puede tener uno, varios o ninguno)
         Route::post('/tournaments/{tournament}/groups', [GroupController::class, 'store'])->whereNumber('tournament');

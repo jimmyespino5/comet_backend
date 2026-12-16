@@ -43,6 +43,7 @@ class Game extends Model
         'away_score',
         'status',
         'decides_winner',
+        'is_third_place',
         'bracket_slot',
         'home_penalties',
         'away_penalties',
@@ -53,6 +54,7 @@ class Game extends Model
         'home_score' => 'integer',
         'away_score' => 'integer',
         'decides_winner' => 'boolean',
+        'is_third_place' => 'boolean',
     ];
 
     /**
