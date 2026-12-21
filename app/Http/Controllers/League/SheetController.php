@@ -151,7 +151,8 @@ class SheetController extends Controller
         $ids = $entries->pluck('player_id')->map(fn ($id) => (int) $id)->all();
 
         // Solo jugadores de la plantilla del equipo en este torneo
-        $rosterIds = TournamentRoster::where('tournament_registration_id', $registration->id)->pluck('player_id')->all();
+        // Los jugadores dados de baja ya no se pueden alinear
+        $rosterIds = TournamentRoster::where('tournament_registration_id', $registration->id)->where('is_active', true)->pluck('player_id')->all();
         if (array_diff($ids, $rosterIds)) {
             return response()->json(['message' => 'Hay jugadores que no pertenecen a la plantilla de este equipo.'], 422);
         }

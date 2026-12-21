@@ -6,6 +6,7 @@ use App\Models\Player;
 use App\Models\Team;
 use App\Models\TournamentRegistration;
 use App\Models\TournamentRoster;
+use App\Services\RosterRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -244,6 +245,33 @@ class PlayerController extends Controller
             ], 422);
         }
 
+        // Un jugador no puede estar activo en dos equipos del mismo torneo, ni repetir dorsal dentro del equipo.
+        // Se revisa antes de crear o modificar nada.
+        $existing = Player::where('dni', $validated['dni'])->first();
+
+        if ($existing) {
+            $conflict = RosterRules::activeElsewhere($existing, $registration);
+            if ($conflict) {
+                return response()->json(['message' => RosterRules::conflictMessage($existing, $conflict)], 422);
+            }
+
+            $alreadyHere = TournamentRoster::where('tournament_registration_id', $registration->id)
+                ->where('player_id', $existing->id)
+                ->where('is_active', true)
+                ->exists();
+            if ($alreadyHere) {
+                return response()->json(['message' => RosterRules::fullName($existing) . ' ya está en la plantilla de este equipo.'], 422);
+            }
+        }
+
+        $jersey = $validated['jersey_number'] ?? null;
+        if ($jersey !== null) {
+            $taken = RosterRules::jerseyTakenBy($registration, (int) $jersey, $existing?->id);
+            if ($taken) {
+                return response()->json(['message' => RosterRules::jerseyMessage((int) $jersey, $taken)], 422);
+            }
+        }
+
         return DB::transaction(function () use ($request, $validated, $registration, $isAdmin) {
             // Buscar al jugador por su cédula o crearlo
             $player = Player::firstOrCreate(
@@ -283,6 +311,12 @@ class PlayerController extends Controller
                 'player_id'                  => $player->id,
             ]);
 
+            // Si regresa de una baja y otro jugador tomó su dorsal mientras tanto, vuelve sin dorsal
+            if ($roster->exists && !$roster->is_active && $roster->jersey_number !== null
+                && RosterRules::jerseyTakenBy($registration, (int) $roster->jersey_number, (int) $player->id)) {
+                $roster->jersey_number = null;
+            }
+
             $incomingNumber = $validated['jersey_number'] ?? null;
             if ($incomingNumber !== null && ($isAdmin || $roster->jersey_number === null)) {
                 $roster->jersey_number = $incomingNumber;
@@ -293,8 +327,10 @@ class PlayerController extends Controller
             return response()->json([
                 'message' => 'Jugador registrado e inscrito en la plantilla correctamente.',
                 'player'  => array_merge($player->toArray(), [
-                    'jersey_number' => $roster->jersey_number,
-                    'is_active'     => $roster->is_active,
+                    'jersey_number'   => $roster->jersey_number,
+                    'is_active'       => $roster->is_active,
+                    'registration_id' => (int) $registration->id,
+                    'tournament_id'   => (int) $registration->tournament_id,
                 ]),
             ], 201);
         });

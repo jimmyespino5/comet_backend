@@ -14,6 +14,7 @@ use App\Http\Controllers\League\GameController;
 use App\Http\Controllers\League\KnockoutController;
 use App\Http\Controllers\League\LiveController;
 use App\Http\Controllers\League\PlayerController;
+use App\Http\Controllers\League\RosterController;
 use App\Http\Controllers\League\RoundController;
 use App\Http\Controllers\League\SheetController;
 use App\Http\Controllers\League\StandingsController;
@@ -76,6 +77,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::match(['put', 'patch', 'post'], '/teams/{team}', [TeamController::class, 'update'])->whereNumber('team');
     Route::get('/teams/{teamId}/roster', [TeamController::class, 'getTeamRoster'])->whereNumber('teamId');
     Route::post('/teams/{team}/players', [PlayerController::class, 'storeForTeam'])->whereNumber('team');
+    // Dorsal, baja y reactivación de un jugador en la plantilla del equipo
+    Route::patch('/teams/{team}/players/{player}', [RosterController::class, 'update'])->whereNumber('team')->whereNumber('player');
 
     // Jugadores: el delegado solo completa datos faltantes de los suyos
     Route::get('/players/{player}', [PlayerController::class, 'show'])->whereNumber('player');

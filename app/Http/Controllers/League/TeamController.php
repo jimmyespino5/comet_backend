@@ -35,15 +35,33 @@ class TeamController extends Controller
 
         $teams = $query->orderBy('name', 'asc')->paginate(15);
 
-        // El frontend espera `players` en cada equipo: reunimos los jugadores de todas sus
-        // inscripciones (sin repetir) y exponemos el dorsal de la plantilla como `jersey_number`.
-        $teams->getCollection()->transform(function (Team $team) {
-            $players = $team->registrations
-                ->flatMap(fn ($registration) => $registration->players)
-                ->unique('id')
-                ->values();
+        // El frontend espera `players` en cada equipo: reunimos los jugadores de todas sus inscripciones (sin repetir).
+        // De cada jugador se toma la plantilla del torneo pedido (tournament_id); si no está en ese, la más reciente.
+        // Se exponen el dorsal, si sigue activo en la plantilla y a qué torneo corresponden esos datos.
+        $preferred = $request->filled('tournament_id') ? (int) $request->query('tournament_id') : null;
 
-            $players->each(fn ($player) => $player->setAttribute('jersey_number', $player->pivot->jersey_number ?? null));
+        $teams->getCollection()->transform(function (Team $team) use ($preferred) {
+            $chosen = [];
+
+            foreach ($team->registrations->sortByDesc('id') as $registration) {
+                $isPreferred = $preferred !== null && (int) $registration->tournament_id === $preferred;
+
+                foreach ($registration->players as $player) {
+                    if (!isset($chosen[$player->id]) || ($isPreferred && !$chosen[$player->id]['preferred'])) {
+                        $chosen[$player->id] = ['player' => $player, 'registration' => $registration, 'preferred' => $isPreferred];
+                    }
+                }
+            }
+
+            $players = collect($chosen)->map(function (array $entry) {
+                $player = $entry['player'];
+                $player->setAttribute('jersey_number', $player->pivot->jersey_number ?? null);
+                $player->setAttribute('is_active', (bool) ($player->pivot->is_active ?? true));
+                $player->setAttribute('registration_id', (int) $entry['registration']->id);
+                $player->setAttribute('tournament_id', (int) $entry['registration']->tournament_id);
+
+                return $player;
+            })->values();
 
             $team->setRelation('players', $players);
             $team->unsetRelation('registrations');
