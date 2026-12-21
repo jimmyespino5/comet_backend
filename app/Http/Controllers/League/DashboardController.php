@@ -75,8 +75,17 @@ class DashboardController extends Controller
         $live = $published()->where('status', 'in_progress')->with($with)->orderBy('scheduled_at')->get()
             ->map(fn ($game) => $this->gameRow($game, $mine))->values()->all();
 
-        $upcoming = $published()->where('status', 'scheduled')->where('scheduled_at', '>=', now()->startOfDay())
-            ->with($with)->orderBy('scheduled_at')->limit(5)->get()
+        // Próximos: los de hoy en adelante, más los programados con fecha ya pasada que siguen sin jugarse
+        // (no deben desaparecer: son justo los que hay que registrar o reprogramar)
+        $startOfToday = now()->startOfDay();
+
+        $overdueGames = $published()->where('status', 'scheduled')->where('scheduled_at', '<', $startOfToday)
+            ->with($with)->orderByDesc('scheduled_at')->limit(3)->get()->reverse()->values();
+
+        $upcomingGames = $published()->where('status', 'scheduled')->where('scheduled_at', '>=', $startOfToday)
+            ->with($with)->orderBy('scheduled_at')->limit(5)->get();
+
+        $upcoming = $overdueGames->concat($upcomingGames)->take(6)
             ->map(fn ($game) => $this->gameRow($game, $mine))->values()->all();
 
         $recent = $published()->where('status', 'completed')->with($with)->orderByDesc('scheduled_at')->limit(5)->get()
@@ -167,6 +176,10 @@ class DashboardController extends Controller
             if ($paused > 0) {
                 $alerts[] = ['level' => 'warning', 'tab' => 'matches', 'message' => $paused === 1 ? 'Hay 1 partido suspendido o aplazado por reprogramar.' : "Hay {$paused} partidos suspendidos o aplazados por reprogramar."];
             }
+            $overdue = $published()->where('status', 'scheduled')->where('scheduled_at', '<', $startOfToday)->count();
+            if ($overdue > 0) {
+                $alerts[] = ['level' => 'warning', 'tab' => 'matches', 'message' => $overdue === 1 ? 'Hay 1 partido con fecha vencida y sin resultado: regístralo o reprográmalo.' : "Hay {$overdue} partidos con fecha vencida y sin resultado: regístralos o reprográmalos."];
+            }
             if ($pendingVerification > 0.005) {
                 $alerts[] = ['level' => 'info', 'tab' => 'finances', 'message' => 'Hay pagos por verificar por $' . number_format($pendingVerification, 2) . '.'];
             }
@@ -223,6 +236,8 @@ class DashboardController extends Controller
             'home_team'      => $this->teamInfo($game->homeRegistration->team),
             'away_team'      => $this->teamInfo($game->awayRegistration->team),
             'is_mine'        => in_array((int) $game->home_registration_id, $mine, true) || in_array((int) $game->away_registration_id, $mine, true),
+            // Programado pero con una fecha anterior a hoy: sigue pendiente de jugarse o reprogramarse
+            'is_overdue'     => $game->status === 'scheduled' && $game->scheduled_at !== null && $game->scheduled_at->lt(now()->startOfDay()),
         ];
     }
 
