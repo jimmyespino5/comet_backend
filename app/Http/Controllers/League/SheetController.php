@@ -10,6 +10,7 @@ use App\Models\MatchPenaltyKick;
 use App\Models\MatchSanction;
 use App\Models\MatchSheet;
 use App\Models\MatchTeamSheet;
+use App\Models\PlayerPayment;
 use App\Models\Team;
 use App\Models\TeamFine;
 use App\Models\TeamPayment;
@@ -364,33 +365,68 @@ class SheetController extends Controller
     // Arbitraje ("Canceló") y multas del equipo en este partido
     // ---------------------------------------------------------------
 
-    /** Registra el pago del arbitraje. Puede combinar monedas y métodos (Bs, divisas, pago móvil, efectivo...). */
+    /**
+     * Cobra un pago a un equipo del partido (la mesa técnica o un admin): arbitraje, inscripción, multas o tarjetas.
+     * Sin `concept` se asume el arbitraje de este partido, como antes.
+     */
     public function storePayment(Request $request, Game $game, TournamentRegistration $registration): JsonResponse
     {
         $this->authorizeEditing($request, $game);
         $this->assertInGame($game, $registration->id);
 
-        $validated = $request->validate(FinanceService::lineRules());
-        $rows = $this->finance->buildPaymentRows($validated['lines'], $request->user()->id);
+        $validated = $request->validate(array_merge([
+            'concept'  => ['nullable', Rule::in(FinanceService::PAYABLE_CONCEPTS)],
+            'match_id' => 'nullable|integer',
+        ], FinanceService::lineRules()));
 
-        foreach ($rows as $row) {
-            TeamPayment::create($row + [
-                'tournament_registration_id' => $registration->id,
-                'match_id'                   => $game->id,
-                'concept'                    => 'referee_fee',
-            ]);
+        $concept = $validated['concept'] ?? 'referee_fee';
+
+        // Solo el arbitraje se ata a un partido: por defecto, este
+        $matchId = null;
+        if ($concept === 'referee_fee') {
+            $matchId = (int) ($validated['match_id'] ?? $game->id);
+
+            $teamPlays = Game::where('id', $matchId)
+                ->where(fn ($q) => $q->where('home_registration_id', $registration->id)->orWhere('away_registration_id', $registration->id))
+                ->exists();
+            if (!$teamPlays) {
+                return response()->json(['message' => 'El partido indicado no corresponde a este equipo.'], 422);
+            }
         }
+
+        $this->finance->registerPayment($registration, $concept, $validated['lines'], $request->user()->id, $matchId, (int) $game->id);
 
         return $this->respond($game, $request);
     }
 
-    /** Anula un pago (queda rechazado, no se borra). */
-    public function voidPayment(Request $request, Game $game, TeamPayment $payment): JsonResponse
+    /**
+     * Anula un cobro de esta planilla (queda rechazado, no se borra).
+     * La mesa técnica solo puede anular lo que ella misma registró hoy; un admin, cualquiera.
+     */
+    public function voidPayment(Request $request, Game $game, int $payment): JsonResponse
     {
         $this->authorizeEditing($request, $game);
-        abort_unless((int) $payment->match_id === (int) $game->id && $payment->concept === 'referee_fee', 404);
 
-        $payment->update(['status' => 'rejected']);
+        $isCard = $request->query('kind') === 'card';
+
+        $record = $isCard
+            ? PlayerPayment::where('collected_match_id', $game->id)->findOrFail($payment)
+            : TeamPayment::where(function ($q) use ($game) {
+                $q->where('collected_match_id', $game->id)
+                    ->orWhere(fn ($legacy) => $legacy->where('match_id', $game->id)->where('concept', 'referee_fee'));
+            })->findOrFail($payment);
+
+        abort_unless(
+            $this->isAdmin($request) || ((int) $record->registered_by === (int) $request->user()->id && $record->payment_date?->isToday()),
+            403,
+            'Solo un administrador puede anular este pago.'
+        );
+
+        $record->update(['status' => 'rejected']);
+
+        if ($isCard) {
+            $this->finance->refreshSanctionPaid($record->sanction);
+        }
 
         return $this->respond($game, $request);
     }
@@ -561,7 +597,7 @@ class SheetController extends Controller
 
     private function respond(Game $game, Request $request): JsonResponse
     {
-        return response()->json($this->payload($game, $this->isAdmin($request)));
+        return response()->json($this->payload($game, $this->isAdmin($request), (int) $request->user()->id));
     }
 
     private function playerName($player): string
@@ -569,7 +605,7 @@ class SheetController extends Controller
         return $player ? trim($player->first_name . ' ' . $player->last_name) : 'Jugador';
     }
 
-    private function payload(Game $game, bool $isAdmin): array
+    private function payload(Game $game, bool $isAdmin, int $userId): array
     {
         $game = Game::with(array_merge(Game::CALENDAR_RELATIONS, [
             'round:id,tournament_id,round_number,name',
@@ -638,7 +674,7 @@ class SheetController extends Controller
                 ],
                 'roster'           => $roster,
                 'lineup'           => $lineup,
-                'finance'          => $this->finance->matchFinance($game->round->tournament, $game, (int) $registration->id),
+                'finance'          => $this->finance->matchFinance($game->round->tournament, $game, (int) $registration->id, $userId, $isAdmin),
             ];
         }
 

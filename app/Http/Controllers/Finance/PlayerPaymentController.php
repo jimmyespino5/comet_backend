@@ -1,66 +1,39 @@
 <?php
 
-namespace App\Http\Controllers\Finance;
+namespace App\Models;
 
-use App\Http\Controllers\Controller;
-use App\Models\PlayerPayment;
-use Illuminate\Http\Request;
+use App\Models\MatchSanction;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
-class PlayerPaymentController extends Controller
+class PlayerPayment extends Model
 {
-    /**
-     * Display a listing of the resource.
-     */
-    public function index()
-    {
-        //
-    }
+    use HasFactory;
 
-    /**
-     * Show the form for creating a new resource.
-     */
-    public function create()
-    {
-        //
-    }
+    protected $fillable = [
+        'match_sanction_id',
+        'amount',
+        'currency',
+        'exchange_rate',
+        'amount_usd',
+        'registered_by',
+        'payment_date',
+        'payment_method',
+        'reference_number',
+        'status',
+        'collected_match_id',
+    ];
 
-    /**
-     * Store a newly created resource in storage.
-     */
-    public function store(Request $request)
-    {
-        //
-    }
+    protected $casts = [
+        'amount' => 'decimal:2',
+        'exchange_rate' => 'decimal:4',
+        'amount_usd' => 'decimal:2',
+        'payment_date' => 'date',
+    ];
 
-    /**
-     * Display the specified resource.
-     */
-    public function show(PlayerPayment $playerPayment)
+    public function sanction(): BelongsTo
     {
-        //
-    }
-
-    /**
-     * Show the form for editing the specified resource.
-     */
-    public function edit(PlayerPayment $playerPayment)
-    {
-        //
-    }
-
-    /**
-     * Update the specified resource in storage.
-     */
-    public function update(Request $request, PlayerPayment $playerPayment)
-    {
-        //
-    }
-
-    /**
-     * Remove the specified resource from storage.
-     */
-    public function destroy(PlayerPayment $playerPayment)
-    {
-        //
+        return $this->belongsTo(MatchSanction::class, 'match_sanction_id');
     }
 }

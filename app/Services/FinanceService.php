@@ -8,6 +8,7 @@ use App\Models\PlayerPayment;
 use App\Models\TeamFine;
 use App\Models\TeamPayment;
 use App\Models\Tournament;
+use App\Models\TournamentRegistration;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -27,6 +28,8 @@ class FinanceService
     public const CURRENCIES = ['USD', 'VES'];
     public const METHODS = ['cash', 'mobile_payment', 'transfer', 'other'];
     public const CONCEPTS = ['entry_fee', 'referee_fee', 'team_fine', 'other'];
+    /** Conceptos que se pueden cobrar: los anteriores más las multas por tarjetas (que se aplican a cada tarjeta pendiente). */
+    public const PAYABLE_CONCEPTS = ['entry_fee', 'referee_fee', 'team_fine', 'card_fine', 'other'];
 
     /** Reglas de validación para un pago con una o varias líneas (p. ej. $5 en efectivo + Bs por pago móvil). */
     public static function lineRules(): array
@@ -88,7 +91,7 @@ class FinanceService
     }
 
     /** Resumen del arbitraje y las multas de un equipo en UN partido (lo usa la planilla). */
-    public function matchFinance(Tournament $tournament, Game $game, int $registrationId): array
+    public function matchFinance(Tournament $tournament, Game $game, int $registrationId, ?int $userId = null, bool $isAdmin = false): array
     {
         $fee = (float) $tournament->referee_fee_per_match;
 
@@ -106,13 +109,40 @@ class FinanceService
             ->orderBy('id')
             ->get();
 
+        // Cobros hechos desde esta planilla (cualquier concepto), más los de arbitraje de este partido
+        $collectedTeam = TeamPayment::where('tournament_registration_id', $registrationId)
+            ->where('status', '!=', 'rejected')
+            ->where(function ($q) use ($game) {
+                $q->where('collected_match_id', $game->id)
+                    ->orWhere(fn ($legacy) => $legacy->where('match_id', $game->id)->where('concept', 'referee_fee'));
+            })
+            ->orderBy('id')
+            ->get();
+
+        $teamId = TournamentRegistration::where('id', $registrationId)->value('team_id');
+        $collectedCards = PlayerPayment::where('collected_match_id', $game->id)
+            ->where('status', '!=', 'rejected')
+            ->whereHas('sanction', fn ($q) => $q->where('team_id', $teamId))
+            ->orderBy('id')
+            ->get();
+
+        // La mesa técnica solo anula lo que ella registró hoy; el admin, cualquier cobro de la planilla
+        $canVoid = fn ($p) => $isAdmin || ((int) $p->registered_by === (int) $userId && $p->payment_date?->isToday());
+
+        $sheetPayments = $collectedTeam->map(fn ($p) => $this->paymentRow($p, 'team', $p->concept) + ['can_void' => (bool) $canVoid($p)])
+            ->concat($collectedCards->map(fn ($p) => $this->paymentRow($p, 'card', 'card_fine', (int) $p->match_sanction_id) + ['can_void' => (bool) $canVoid($p)]))
+            ->values()
+            ->all();
+
         return [
             'referee_fee'        => $fee,
             'paid_usd'           => $paid,
             'due_usd'            => round(max($fee - $paid, 0), 2),
             'paid'               => $fee <= 0 || $paid + 0.005 >= $fee,
             'last_exchange_rate' => $this->lastExchangeRate(),
-            'payments'           => $payments->map(fn ($p) => $this->paymentRow($p))->values()->all(),
+            'payments'           => $sheetPayments,
+            // Estado de cuenta completo del equipo: lo que debe por cada concepto, para cobrar desde la planilla
+            'statement'          => $this->statementFor($tournament, $registrationId),
             'fines'              => $fines->map(fn ($f) => [
                 'id'     => (int) $f->id,
                 'reason' => $f->reason,
@@ -126,7 +156,7 @@ class FinanceService
      * Estado de cuenta de los equipos de un torneo.
      * Con $delegateId solo devuelve los equipos de ese delegado.
      */
-    public function statements(Tournament $tournament, ?int $delegateId = null): array
+    public function statements(Tournament $tournament, ?int $delegateId = null, ?int $onlyRegistrationId = null): array
     {
         $fee = (float) $tournament->referee_fee_per_match;
         $entryFee = (float) $tournament->entry_fee;
@@ -140,6 +170,10 @@ class FinanceService
         $registrations = $delegateId !== null
             ? $all->filter(fn ($r) => (int) ($r->team->delegate_id ?? 0) === $delegateId)->values()
             : $all;
+
+        if ($onlyRegistrationId !== null) {
+            $registrations = $registrations->filter(fn ($r) => (int) $r->id === $onlyRegistrationId)->values();
+        }
 
         $regIds = $registrations->pluck('id')->map(fn ($id) => (int) $id)->all();
         if (!$regIds) {
@@ -272,6 +306,159 @@ class FinanceService
         usort($result, fn ($a, $b) => strcmp($a['team']['name'], $b['team']['name']));
 
         return $result;
+    }
+
+    /** Estado de cuenta de UN equipo (inscripción) del torneo. */
+    public function statementFor(Tournament $tournament, int $registrationId): ?array
+    {
+        return $this->statements($tournament, null, $registrationId)[0] ?? null;
+    }
+
+    /**
+     * Registra un cobro de un equipo, con una o varias líneas (monedas y métodos distintos).
+     *
+     * - Inscripción, multas del equipo y multas por tarjetas NO pueden superar lo que el equipo debe por ese concepto:
+     *   así un pago mal clasificado no queda como un "saldo a favor" que no descuenta nada.
+     * - Las multas por tarjetas se aplican a las tarjetas pendientes, de la más antigua a la más reciente.
+     * - Arbitraje y "otro" admiten abonos adelantados.
+     *
+     * @param int|null $matchId          partido al que corresponde el arbitraje (null = abono general)
+     * @param int|null $collectedMatchId planilla desde la que se cobró (null = módulo de pagos)
+     */
+    public function registerPayment(
+        TournamentRegistration $registration,
+        string $concept,
+        array $lines,
+        ?int $userId,
+        ?int $matchId = null,
+        ?int $collectedMatchId = null
+    ): void {
+        $tournament = Tournament::findOrFail($registration->tournament_id);
+        $rows = $this->buildPaymentRows($lines, $userId);
+        $totalUsd = round((float) collect($rows)->sum('amount_usd'), 2);
+
+        if ($concept === 'card_fine') {
+            $this->registerCardPayment($registration, $tournament, $rows, $totalUsd, $collectedMatchId);
+
+            return;
+        }
+
+        $statement = $this->statementFor($tournament, (int) $registration->id);
+        $capped = [
+            'entry_fee' => [$statement['entry']['balance'] ?? 0, 'la inscripción'],
+            'team_fine' => [$statement['fines']['balance'] ?? 0, 'las multas del equipo'],
+        ];
+
+        if (isset($capped[$concept])) {
+            [$balance, $label] = $capped[$concept];
+            $pending = max((float) $balance, 0);
+
+            if ($totalUsd > $pending + 0.02) {
+                throw ValidationException::withMessages([
+                    'lines' => $pending <= 0.005
+                        ? "El equipo no tiene deuda por {$label}. Si el pago es por otro concepto, elígelo en «¿A qué corresponde?»."
+                        : sprintf('El monto ($%.2f) supera lo que el equipo debe por %s ($%.2f).', $totalUsd, $label, $pending),
+                ]);
+            }
+        }
+
+        foreach ($rows as $row) {
+            TeamPayment::create($row + [
+                'tournament_registration_id' => $registration->id,
+                'match_id'                   => $matchId,
+                'concept'                    => $concept,
+                'collected_match_id'         => $collectedMatchId,
+            ]);
+        }
+    }
+
+    /** Reparte el pago entre las tarjetas pendientes del equipo (la más antigua primero). */
+    private function registerCardPayment(TournamentRegistration $registration, Tournament $tournament, array $rows, float $totalUsd, ?int $collectedMatchId): void
+    {
+        $tournamentGameIds = Game::whereHas('round', fn ($q) => $q->where('tournament_id', $tournament->id))->pluck('id');
+
+        $sanctions = MatchSanction::where('team_id', $registration->team_id)
+            ->whereIn('match_id', $tournamentGameIds)
+            ->where('fine_amount', '>', 0)
+            ->orderBy('id')
+            ->get();
+
+        // Lo ya pagado (o por verificar) de cada tarjeta
+        $paid = PlayerPayment::whereIn('match_sanction_id', $sanctions->pluck('id'))
+            ->whereIn('status', ['approved', 'pending'])
+            ->selectRaw('match_sanction_id, SUM(amount_usd) as total')
+            ->groupBy('match_sanction_id')
+            ->pluck('total', 'match_sanction_id');
+
+        $remaining = [];
+        foreach ($sanctions as $sanction) {
+            $left = round((float) $sanction->fine_amount - (float) ($paid[$sanction->id] ?? 0), 2);
+            if ($left > 0.004) {
+                $remaining[(int) $sanction->id] = $left;
+            }
+        }
+
+        $pending = round(array_sum($remaining), 2);
+
+        if ($pending <= 0.005) {
+            throw ValidationException::withMessages(['lines' => 'El equipo no tiene multas por tarjetas pendientes.']);
+        }
+        if ($totalUsd > $pending + 0.02) {
+            throw ValidationException::withMessages([
+                'lines' => sprintf('El monto ($%.2f) supera lo que el equipo debe por tarjetas ($%.2f).', $totalUsd, $pending),
+            ]);
+        }
+
+        $touched = [];
+
+        foreach ($rows as $row) {
+            $usdLeft = (float) $row['amount_usd'];
+            $amountLeft = (float) $row['amount'];
+
+            foreach (array_keys($remaining) as $sanctionId) {
+                if ($usdLeft <= 0.004) {
+                    break;
+                }
+                if ($remaining[$sanctionId] <= 0.004) {
+                    continue;
+                }
+
+                $take = round(min($remaining[$sanctionId], $usdLeft), 2);
+                $isLastChunk = $take + 0.004 >= $usdLeft;
+
+                // En bolívares el monto se reparte con la misma tasa; el último tramo se lleva el resto para no perder centavos
+                $amount = $row['currency'] === 'USD'
+                    ? $take
+                    : ($isLastChunk ? $amountLeft : round($take * (float) $row['exchange_rate'], 2));
+
+                PlayerPayment::create(array_merge($row, [
+                    'amount_usd'         => $take,
+                    'amount'             => round($amount, 2),
+                    'match_sanction_id'  => $sanctionId,
+                    'collected_match_id' => $collectedMatchId,
+                ]));
+
+                $remaining[$sanctionId] = round($remaining[$sanctionId] - $take, 2);
+                $usdLeft = round($usdLeft - $take, 2);
+                $amountLeft = round($amountLeft - $amount, 2);
+                $touched[$sanctionId] = true;
+            }
+        }
+
+        foreach (array_keys($touched) as $sanctionId) {
+            $this->refreshSanctionPaid(MatchSanction::find($sanctionId));
+        }
+    }
+
+    /** `is_paid` de la tarjeta: verdadero cuando los pagos aprobados cubren la multa. */
+    public function refreshSanctionPaid(?MatchSanction $sanction): void
+    {
+        if (!$sanction) {
+            return;
+        }
+
+        $paid = (float) PlayerPayment::where('match_sanction_id', $sanction->id)->where('status', 'approved')->sum('amount_usd');
+        $sanction->update(['is_paid' => $paid + 0.005 >= (float) $sanction->fine_amount && (float) $sanction->fine_amount > 0]);
     }
 
     /** Cobrado, pagado y saldo de una categoría (el saldo negativo es crédito a favor del equipo). */

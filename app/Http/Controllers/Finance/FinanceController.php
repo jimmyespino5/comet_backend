@@ -64,7 +64,7 @@ class FinanceController extends Controller
     public function storePayment(Request $request, TournamentRegistration $registration): JsonResponse
     {
         $validated = $request->validate(array_merge([
-            'concept'  => ['required', Rule::in(FinanceService::CONCEPTS)],
+            'concept'  => ['required', Rule::in(FinanceService::PAYABLE_CONCEPTS)],
             'match_id' => 'nullable|integer',
         ], FinanceService::lineRules()));
 
@@ -73,15 +73,8 @@ class FinanceController extends Controller
             return response()->json(['message' => 'El partido indicado no corresponde a este equipo.'], 422);
         }
 
-        $rows = $this->finance->buildPaymentRows($validated['lines'], $request->user()->id);
-
-        foreach ($rows as $row) {
-            TeamPayment::create($row + [
-                'tournament_registration_id' => $registration->id,
-                'match_id'                   => $matchId,
-                'concept'                    => $validated['concept'],
-            ]);
-        }
+        // Las multas por tarjetas se reparten entre las tarjetas pendientes; el resto tiene tope en lo que se debe
+        $this->finance->registerPayment($registration, $validated['concept'], $validated['lines'], $request->user()->id, $matchId);
 
         return response()->json(['message' => 'Pago registrado.'], 201);
     }
@@ -199,14 +192,9 @@ class FinanceController extends Controller
             ->exists();
     }
 
-    /** `is_paid` de la tarjeta: verdadero cuando los pagos aprobados cubren la multa. */
+    /** `is_paid` de la tarjeta: lo calcula el servicio de finanzas. */
     private function refreshSanctionPaid(?MatchSanction $sanction): void
     {
-        if (!$sanction) {
-            return;
-        }
-
-        $paid = (float) PlayerPayment::where('match_sanction_id', $sanction->id)->where('status', 'approved')->sum('amount_usd');
-        $sanction->update(['is_paid' => $paid + 0.005 >= (float) $sanction->fine_amount && (float) $sanction->fine_amount > 0]);
+        $this->finance->refreshSanctionPaid($sanction);
     }
 }
