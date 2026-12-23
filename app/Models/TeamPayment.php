@@ -25,6 +25,7 @@ class TeamPayment extends Model
         'payment_method',
         'reference_number',
         'status',
+        'collected_match_id',
     ];
 
     protected $casts = [

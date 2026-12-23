@@ -363,12 +363,19 @@ class FinanceService
         }
 
         foreach ($rows as $row) {
-            TeamPayment::create($row + [
+            $payment = new TeamPayment($row + [
                 'tournament_registration_id' => $registration->id,
                 'match_id'                   => $matchId,
                 'concept'                    => $concept,
-                'collected_match_id'         => $collectedMatchId,
             ]);
+
+            // La planilla de origen se asigna directamente (no por asignación masiva): así se guarda siempre,
+            // aunque el modelo no tenga esa columna en $fillable. Sin ella, el cobro no aparecería en la planilla.
+            if ($collectedMatchId !== null) {
+                $payment->collected_match_id = $collectedMatchId;
+            }
+
+            $payment->save();
         }
     }
 
@@ -431,12 +438,18 @@ class FinanceService
                     ? $take
                     : ($isLastChunk ? $amountLeft : round($take * (float) $row['exchange_rate'], 2));
 
-                PlayerPayment::create(array_merge($row, [
-                    'amount_usd'         => $take,
-                    'amount'             => round($amount, 2),
-                    'match_sanction_id'  => $sanctionId,
-                    'collected_match_id' => $collectedMatchId,
+                $payment = new PlayerPayment(array_merge($row, [
+                    'amount_usd'        => $take,
+                    'amount'            => round($amount, 2),
+                    'match_sanction_id' => $sanctionId,
                 ]));
+
+                // Asignación directa de la planilla de origen (ver el comentario de los pagos del equipo)
+                if ($collectedMatchId !== null) {
+                    $payment->collected_match_id = $collectedMatchId;
+                }
+
+                $payment->save();
 
                 $remaining[$sanctionId] = round($remaining[$sanctionId] - $take, 2);
                 $usdLeft = round($usdLeft - $take, 2);
